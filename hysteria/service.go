@@ -9,6 +9,7 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/quic-go"
@@ -52,7 +53,7 @@ type Service[U comparable] struct {
 	xplusPassword string
 	tlsConfig     aTLS.ServerConfig
 	quicConfig    *quic.Config
-	userMap       map[string]U
+	userMap       atomic.Pointer[map[string]U]
 	udpDisabled   bool
 	udpTimeout    time.Duration
 	handler       ServerHandler
@@ -82,7 +83,7 @@ func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
 	if options.ReceiveBPS == 0 {
 		return nil, E.New("missing download speed configuration")
 	}
-	return &Service[U]{
+	service := &Service[U]{
 		ctx:           options.Context,
 		logger:        options.Logger,
 		brutalDebug:   options.BrutalDebug,
@@ -91,19 +92,22 @@ func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
 		xplusPassword: options.XPlusPassword,
 		tlsConfig:     options.TLSConfig,
 		quicConfig:    quicConfig,
-		userMap:       make(map[string]U),
 		handler:       options.Handler,
 		udpDisabled:   options.UDPDisabled,
 		udpTimeout:    options.UDPTimeout,
-	}, nil
+	}
+	service.userMap.Store(&map[string]U{})
+	return service, nil
 }
 
+// UpdateUsers stores a new map instead of changing the current one, which
+// connections read while authenticating.
 func (s *Service[U]) UpdateUsers(userList []U, passwordList []string) {
 	userMap := make(map[string]U)
 	for i, user := range userList {
 		userMap[passwordList[i]] = user
 	}
-	s.userMap = userMap
+	s.userMap.Store(&userMap)
 }
 
 func (s *Service[U]) Start(conn net.PacketConn) error {
@@ -173,7 +177,7 @@ func (s *serverSession[U]) handleConnection() {
 		s.closeWithError0(ErrorCodeProtocolError, E.Cause(err, "read client hello"))
 		return
 	}
-	user, loaded := s.userMap[clientHello.Auth]
+	user, loaded := (*s.userMap.Load())[clientHello.Auth]
 	if !loaded {
 		WriteServerHello(controlStream, ServerHello{
 			OK:      false,

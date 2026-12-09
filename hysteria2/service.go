@@ -9,6 +9,7 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/quic-go"
@@ -64,7 +65,7 @@ type Service[U comparable] struct {
 	salamanderPassword    string
 	tlsConfig             aTLS.ServerConfig
 	quicConfig            *quic.Config
-	userMap               map[string]U
+	userMap               atomic.Pointer[map[string]U]
 	udpDisabled           bool
 	udpTimeout            time.Duration
 	handler               ServerHandler
@@ -110,7 +111,7 @@ func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
 			return nil, E.Cause(err, "create realm server")
 		}
 	}
-	return &Service[U]{
+	service := &Service[U]{
 		ctx:                   options.Context,
 		logger:                options.Logger,
 		brutalDebug:           options.BrutalDebug,
@@ -120,22 +121,25 @@ func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
 		salamanderPassword:    options.SalamanderPassword,
 		tlsConfig:             options.TLSConfig,
 		quicConfig:            quicConfig,
-		userMap:               make(map[string]U),
 		udpDisabled:           options.UDPDisabled,
 		udpTimeout:            options.UDPTimeout,
 		handler:               options.Handler,
 		masqueradeHandler:     options.MasqueradeHandler,
 		bbrProfile:            bbrProfile,
 		realmServer:           realmServer,
-	}, nil
+	}
+	service.userMap.Store(&map[string]U{})
+	return service, nil
 }
 
+// UpdateUsers stores a new map instead of changing the current one, which
+// connections read while authenticating.
 func (s *Service[U]) UpdateUsers(userList []U, passwordList []string) {
 	userMap := make(map[string]U)
 	for i, user := range userList {
 		userMap[passwordList[i]] = user
 	}
-	s.userMap = userMap
+	s.userMap.Store(&userMap)
 }
 
 func (s *Service[U]) Start(conn net.PacketConn) error {
@@ -250,7 +254,7 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		request := protocol.AuthRequestFromHeader(r.Header)
-		user, loaded := s.userMap[request.Auth]
+		user, loaded := (*s.userMap.Load())[request.Auth]
 		if !loaded {
 			s.masqueradeHandler.ServeHTTP(w, r)
 			return
