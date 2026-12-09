@@ -190,6 +190,7 @@ type serverSession[U comparable] struct {
 	connDone   chan struct{}
 	connErr    error
 	authDone   chan struct{}
+	authOnce   sync.Once
 	authUser   U
 	udpAccess  sync.RWMutex
 	udpConnMap map[uint16]*udpPacketConn
@@ -268,8 +269,17 @@ func (s *serverSession[U]) handleUniStream(stream *quic.ReceiveStream) error {
 		if !bytes.Equal(tuicToken, buffer.Range(2+16, 2+16+32)) {
 			return E.New("authentication: token mismatch")
 		}
-		s.authUser = user
-		close(s.authDone)
+		// Each uni stream has its own goroutine, so two valid requests can
+		// both get past the check above; only one may close authDone.
+		var accepted bool
+		s.authOnce.Do(func() {
+			s.authUser = user
+			close(s.authDone)
+			accepted = true
+		})
+		if !accepted {
+			return E.New("authentication: multiple authentication requests")
+		}
 		return nil
 	case CommandPacket:
 		select {

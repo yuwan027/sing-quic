@@ -236,7 +236,8 @@ type serverSession[U comparable] struct {
 	connAccess    sync.Mutex
 	connDone      chan struct{}
 	connErr       error
-	authenticated bool
+	authAccess    sync.Mutex
+	authenticated atomic.Bool
 	authUser      U
 	udpAccess     sync.RWMutex
 	udpConnMap    map[uint32]*udpPacketConn
@@ -244,7 +245,11 @@ type serverSession[U comparable] struct {
 
 func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost && r.Host == protocol.URLHost && r.URL.Path == protocol.URLPath {
-		if s.authenticated {
+		// HTTP/3 serves each request on its own goroutine; concurrent auth
+		// requests must not both set the user and the congestion control.
+		s.authAccess.Lock()
+		defer s.authAccess.Unlock()
+		if s.authenticated.Load() {
 			protocol.AuthResponseToHeader(w.Header(), protocol.AuthResponse{
 				UDPEnabled: !s.udpDisabled,
 				Rx:         s.receiveBPS,
@@ -260,7 +265,7 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.authUser = user
-		s.authenticated = true
+		s.authenticated.Store(true)
 		var rxAuto bool
 		if s.receiveBPS > 0 && s.ignoreClientBandwidth && request.Rx == 0 {
 			s.logger.Debug("process connection from ", r.RemoteAddr, ": BBR disabled by server")
@@ -308,7 +313,7 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *serverSession[U]) dispatchStream(frameType http3.FrameType, stream *quic.Stream, err error) (bool, error) {
-	if !s.authenticated || err != nil {
+	if !s.authenticated.Load() || err != nil {
 		return false, nil
 	}
 	if frameType != protocol.FrameTypeTCPRequest {
